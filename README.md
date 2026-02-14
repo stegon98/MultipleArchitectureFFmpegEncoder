@@ -51,6 +51,12 @@ Print ffmpeg command before each encode:
 python hevc_converter.py -i "D:\video\movie.mp4" --platform amd --print-cmd
 ```
 
+Encode and score quality vs original:
+
+```bash
+python hevc_converter.py -i "D:\video\movie.mp4" --platform amd --quality quality_plus --score all --score-sample-seconds 120
+```
+
 ## GUI Side-by-Side Comparison
 
 In single-file mode, after conversion finishes, the GUI enables `Open Side-by-Side`.
@@ -71,6 +77,40 @@ Available profiles:
 - `quality`
 - `balanced`
 - `compact`
+
+## Objective Quality Scoring
+
+Use `--score` to compare encoded output against the source after each conversion.
+
+- `--score none`: disable scoring (default)
+- `--score ssim`
+- `--score psnr`
+- `--score vmaf` (requires ffmpeg `libvmaf` filter)
+- `--score all` (tries VMAF + SSIM + PSNR)
+
+Use `--score-sample-seconds N` to score only the first `N` seconds (`0` = full video).
+
+The tool prints:
+- `overall` score in `0..100`
+- individual metrics (`vmaf`, `ssim`, `psnr`)
+
+Scoring fallback behavior:
+- If `libvmaf` is missing, VMAF is skipped and the tool still reports SSIM/PSNR when requested.
+
+### Cross-Hardware Comparison Workflow
+
+To compare AMD vs NVIDIA vs Apple quality at the same target ratio:
+
+1. Use the same source clip on each machine.
+2. Run the same profile and ratio (for example `quality_plus`, `0.50`).
+3. Use the same scoring settings (for example `--score all --score-sample-seconds 120`).
+4. Compare `overall`, `vmaf`, `ssim`, and `psnr` from logs.
+
+Recommended baseline command:
+
+```bash
+python hevc_converter.py -i "D:\video\sample.mp4" --platform auto --quality quality_plus --target-ratio 0.50 --score all --score-sample-seconds 120 --print-cmd
+```
 
 ## Encoder Tuning Summary
 

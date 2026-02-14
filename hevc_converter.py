@@ -49,6 +49,7 @@ ENCODER_BY_PLATFORM = {
 
 QUALITY_LEVELS = ("archive", "quality_plus", "quality", "balanced", "compact")
 SUBTITLE_MODES = ("none", "copy", "mov_text")
+SCORE_MODES = ("none", "ssim", "psnr", "vmaf", "all")
 
 
 @dataclass
@@ -288,6 +289,146 @@ def detect_encoder_candidates(ffmpeg_bin: str, user_platform: str) -> list[tuple
     if candidates:
         return candidates
     raise ConverterError("No supported hardware HEVC encoder found (NVENC/AMF/VideoToolbox).")
+
+
+def ffmpeg_filter_exists(ffmpeg_bin: str, filter_name: str) -> bool:
+    proc = run_command([ffmpeg_bin, "-hide_banner", "-filters"], check=False)
+    payload = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return re.search(rf"\b{re.escape(filter_name)}\b", payload) is not None
+
+
+def _run_video_metric(
+    ffmpeg_bin: str,
+    dist_path: Path,
+    ref_path: Path,
+    metric_filter: str,
+    sample_seconds: float,
+) -> str:
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-i",
+        str(dist_path),
+        "-i",
+        str(ref_path),
+        "-lavfi",
+        metric_filter,
+        "-an",
+        "-sn",
+        "-dn",
+    ]
+    if sample_seconds > 0:
+        cmd += ["-t", f"{sample_seconds:.3f}"]
+    cmd += ["-f", "null", "-"]
+    proc = run_command(cmd, check=False)
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if proc.returncode != 0:
+        raise ConverterError(f"Metric command failed for filter: {metric_filter}\n{output.strip()}")
+    return output
+
+
+def _parse_last_float(pattern: str, text: str) -> float | None:
+    matches = re.findall(pattern, text, flags=re.IGNORECASE)
+    if not matches:
+        return None
+    try:
+        return float(matches[-1])
+    except ValueError:
+        return None
+
+
+def compute_quality_metrics(
+    ffmpeg_bin: str,
+    ref_path: Path,
+    dist_path: Path,
+    score_mode: str,
+    sample_seconds: float,
+    log: Callable[[str], None],
+) -> dict[str, float]:
+    if score_mode == "none":
+        return {}
+
+    want_vmaf = score_mode in ("vmaf", "all")
+    want_ssim = score_mode in ("ssim", "all")
+    want_psnr = score_mode in ("psnr", "all")
+
+    metrics: dict[str, float] = {}
+
+    if want_vmaf:
+        if not ffmpeg_filter_exists(ffmpeg_bin, "libvmaf"):
+            log("SCORE: libvmaf filter not available in this ffmpeg build, skipping VMAF.")
+            if score_mode == "vmaf":
+                want_ssim = True
+                want_psnr = True
+        else:
+            vmaf_json = Path(f".vmaf_{int(time.time() * 1000)}_{os.getpid()}.json")
+            try:
+                filter_graph = (
+                    "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist0];"
+                    "[1:v]settb=AVTB,setpts=PTS-STARTPTS[ref0];"
+                    "[dist0][ref0]scale2ref=flags=bicubic[dist][ref];"
+                    f"[dist][ref]libvmaf=log_fmt=json:log_path={vmaf_json.as_posix()}"
+                )
+                _run_video_metric(ffmpeg_bin, dist_path, ref_path, filter_graph, sample_seconds)
+                if vmaf_json.exists():
+                    payload = json.loads(vmaf_json.read_text(encoding="utf-8"))
+                    pooled = payload.get("pooled_metrics", {})
+                    vmaf_mean = (((pooled.get("vmaf") or {}).get("mean")))
+                    if vmaf_mean is None:
+                        frames = payload.get("frames") or []
+                        values = [
+                            _to_float((f.get("metrics") or {}).get("vmaf"), -1.0)
+                            for f in frames
+                            if isinstance(f, dict)
+                        ]
+                        values = [v for v in values if v >= 0]
+                        if values:
+                            vmaf_mean = sum(values) / len(values)
+                    if vmaf_mean is not None:
+                        metrics["vmaf"] = float(vmaf_mean)
+            finally:
+                if vmaf_json.exists():
+                    try:
+                        vmaf_json.unlink()
+                    except OSError:
+                        pass
+
+    if want_ssim:
+        ssim_graph = (
+            "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist0];"
+            "[1:v]settb=AVTB,setpts=PTS-STARTPTS[ref0];"
+            "[dist0][ref0]scale2ref=flags=bicubic[dist][ref];"
+            "[dist][ref]ssim"
+        )
+        out = _run_video_metric(ffmpeg_bin, dist_path, ref_path, ssim_graph, sample_seconds)
+        ssim_all = _parse_last_float(r"All:\s*([0-9]*\.?[0-9]+)", out)
+        if ssim_all is not None:
+            metrics["ssim"] = ssim_all
+
+    if want_psnr:
+        psnr_graph = (
+            "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist0];"
+            "[1:v]settb=AVTB,setpts=PTS-STARTPTS[ref0];"
+            "[dist0][ref0]scale2ref=flags=bicubic[dist][ref];"
+            "[dist][ref]psnr"
+        )
+        out = _run_video_metric(ffmpeg_bin, dist_path, ref_path, psnr_graph, sample_seconds)
+        psnr_avg = _parse_last_float(r"average:\s*([0-9]*\.?[0-9]+)", out)
+        if psnr_avg is not None:
+            metrics["psnr"] = psnr_avg
+
+    if "vmaf" in metrics:
+        metrics["score"] = metrics["vmaf"]
+    elif "ssim" in metrics and "psnr" in metrics:
+        ssim_100 = max(0.0, min(100.0, metrics["ssim"] * 100.0))
+        psnr_100 = max(0.0, min(100.0, (metrics["psnr"] / 50.0) * 100.0))
+        metrics["score"] = (ssim_100 * 0.7) + (psnr_100 * 0.3)
+    elif "ssim" in metrics:
+        metrics["score"] = max(0.0, min(100.0, metrics["ssim"] * 100.0))
+    elif "psnr" in metrics:
+        metrics["score"] = max(0.0, min(100.0, (metrics["psnr"] / 50.0) * 100.0))
+
+    return metrics
 
 
 def _tier_from_height(height: int) -> int:
@@ -652,6 +793,8 @@ def convert_one(
     force_non_h264: bool,
     dry_run: bool,
     print_cmd: bool,
+    score_mode: str,
+    score_sample_seconds: float,
     log: Callable[[str], None],
 ) -> bool:
     info = probe_video(ffprobe_bin, input_file)
@@ -697,6 +840,27 @@ def convert_one(
                 out_size = output_path.stat().st_size
                 ratio = (out_size / in_size) if in_size > 0 else 0
                 log(f"DONE: {output_path} | size ratio={ratio:.3f}")
+                if score_mode != "none":
+                    log("SCORE: analyzing encoded video against source...")
+                    metrics = compute_quality_metrics(
+                        ffmpeg_bin=ffmpeg_bin,
+                        ref_path=input_file,
+                        dist_path=output_path,
+                        score_mode=score_mode,
+                        sample_seconds=score_sample_seconds,
+                        log=log,
+                    )
+                    if metrics:
+                        msg = (
+                            f"SCORE: overall={metrics.get('score', 0.0):.2f}/100"
+                            f" | vmaf={metrics.get('vmaf', float('nan')):.3f}"
+                            f" | ssim={metrics.get('ssim', float('nan')):.5f}"
+                            f" | psnr={metrics.get('psnr', float('nan')):.3f} dB"
+                        )
+                        msg = msg.replace("nan", "n/a")
+                        log(msg)
+                    else:
+                        log("SCORE: no metric result produced.")
             else:
                 log(f"DONE: {output_path}")
             return True
@@ -731,6 +895,8 @@ def convert_batch(
     force_non_h264: bool,
     dry_run: bool,
     print_cmd: bool,
+    score_mode: str,
+    score_sample_seconds: float,
     log: Callable[[str], None],
 ) -> tuple[int, int]:
     files = find_input_files(input_path, recursive=recursive)
@@ -758,6 +924,8 @@ def convert_batch(
                 force_non_h264=force_non_h264,
                 dry_run=dry_run,
                 print_cmd=print_cmd,
+                score_mode=score_mode,
+                score_sample_seconds=score_sample_seconds,
                 log=log,
             )
             if changed:
@@ -790,6 +958,18 @@ def parse_args(argv: Iterable[str]) -> argparse.Namespace:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--force-non-h264", action="store_true", help="Encode even when source codec is not h264.")
     parser.add_argument("--print-cmd", action="store_true", help="Print ffmpeg command before encoding.")
+    parser.add_argument(
+        "--score",
+        choices=SCORE_MODES,
+        default="none",
+        help="Compute quality score after encode: vmaf/ssim/psnr/all.",
+    )
+    parser.add_argument(
+        "--score-sample-seconds",
+        type=float,
+        default=0.0,
+        help="Analyze only the first N seconds for scoring (0 = full video).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print commands only.")
     parser.add_argument("--ffmpeg-bin", default="ffmpeg")
     parser.add_argument("--ffprobe-bin", default="ffprobe")
@@ -805,6 +985,8 @@ def run_cli(args: argparse.Namespace) -> int:
         raise ConverterError(f"ffmpeg not found: {args.ffmpeg_bin}")
     if not ffmpeg_exists(args.ffprobe_bin):
         raise ConverterError(f"ffprobe not found: {args.ffprobe_bin}")
+    if args.score_sample_seconds < 0:
+        raise ConverterError("--score-sample-seconds must be >= 0")
 
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -829,6 +1011,8 @@ def run_cli(args: argparse.Namespace) -> int:
         force_non_h264=args.force_non_h264,
         dry_run=args.dry_run,
         print_cmd=args.print_cmd,
+        score_mode=args.score,
+        score_sample_seconds=args.score_sample_seconds,
         log=print,
     )
     print(f"Finished. Converted={ok}, skipped/failed={skipped}")
@@ -855,6 +1039,8 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
     ffmpeg_var = tk.StringVar(value=default_ffmpeg_bin)
     ffprobe_var = tk.StringVar(value=default_ffprobe_bin)
     print_cmd_var = tk.BooleanVar(value=False)
+    score_var = tk.StringVar(value="none")
+    score_seconds_var = tk.StringVar(value="0")
 
     log_queue: queue.Queue[str] = queue.Queue()
     running = {"value": False}
@@ -919,6 +1105,9 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
             ratio = float(ratio_var.get())
             if not (0.20 <= ratio <= 0.95):
                 raise ConverterError("Target ratio must be between 0.20 and 0.95.")
+            score_seconds = float(score_seconds_var.get())
+            if score_seconds < 0:
+                raise ConverterError("Score sample seconds must be >= 0.")
             if not ffmpeg_exists(ffmpeg_var.get()):
                 raise ConverterError(f"ffmpeg not found: {ffmpeg_var.get()}")
             if not ffmpeg_exists(ffprobe_var.get()):
@@ -944,6 +1133,8 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
                 force_non_h264=force_var.get(),
                 dry_run=False,
                 print_cmd=print_cmd_var.get(),
+                score_mode=score_var.get(),
+                score_sample_seconds=score_seconds,
                 log=qlog,
             )
             qlog(f"Finished. Converted={ok}, skipped/failed={skipped}")
@@ -1006,6 +1197,10 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
     ttk.Checkbutton(frm, text="Overwrite", variable=overwrite_var).grid(row=3, column=2, sticky="w", **pad)
     ttk.Checkbutton(frm, text="Force non-h264", variable=force_var).grid(row=3, column=3, sticky="w", **pad)
     ttk.Checkbutton(frm, text="Print ffmpeg cmd", variable=print_cmd_var).grid(row=3, column=4, sticky="w", **pad)
+    ttk.Label(frm, text="Score").grid(row=3, column=5, sticky="e", **pad)
+    ttk.Combobox(frm, textvariable=score_var, values=SCORE_MODES, width=10).grid(row=3, column=6, sticky="w", **pad)
+    ttk.Entry(frm, textvariable=score_seconds_var, width=6).grid(row=3, column=7, sticky="w", **pad)
+    ttk.Label(frm, text="sec").grid(row=3, column=8, sticky="w", **pad)
 
     ttk.Label(frm, text="ffmpeg").grid(row=4, column=0, sticky="w", **pad)
     ttk.Entry(frm, textvariable=ffmpeg_var, width=35).grid(row=4, column=1, columnspan=3, sticky="we", **pad)
