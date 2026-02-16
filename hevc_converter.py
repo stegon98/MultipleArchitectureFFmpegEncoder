@@ -776,7 +776,7 @@ def make_output_path(input_file: Path, input_root: Path, output_dir: Path) -> Pa
     rel_dir = input_file.parent.relative_to(input_root) if input_root.is_dir() else Path(".")
     target_dir = output_dir / rel_dir
     target_dir.mkdir(parents=True, exist_ok=True)
-    return target_dir / f"{input_file.stem}.hevc.mp4"
+    return target_dir / f"{input_file.stem}.mp4"
 
 
 def convert_one(
