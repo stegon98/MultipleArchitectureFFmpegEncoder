@@ -802,6 +802,14 @@ def convert_one(
         log(f"SKIP (codec={info.codec_name}): {input_file}")
         return False
 
+    computed_target = compute_target_bitrate(info.video_bitrate, info.height, target_ratio)
+    if computed_target >= info.video_bitrate:
+        log(
+            f"SKIP (target>=source): {input_file.name} | "
+            f"source_vb={bitrate_to_k(info.video_bitrate)} target_vb={bitrate_to_k(computed_target)}"
+        )
+        return False
+
     output_path = make_output_path(input_file, input_root, output_dir)
     if output_path.exists() and not overwrite:
         log(f"SKIP (exists): {output_path}")
@@ -954,7 +962,7 @@ def parse_args(argv: Iterable[str]) -> argparse.Namespace:
         help="Target video bitrate ratio vs source video bitrate (default: 0.50).",
     )
     parser.add_argument("--recursive", action="store_true", help="If input is folder, scan recursively.")
-    parser.add_argument("--subs", choices=SUBTITLE_MODES, default="none", help="Subtitle handling for output MP4.")
+    parser.add_argument("--subs", choices=SUBTITLE_MODES, default="copy", help="Subtitle handling for output MP4.")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--force-non-h264", action="store_true", help="Encode even when source codec is not h264.")
     parser.add_argument("--print-cmd", action="store_true", help="Print ffmpeg command before encoding.")
@@ -1035,7 +1043,7 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
     recursive_var = tk.BooleanVar(value=True)
     overwrite_var = tk.BooleanVar(value=False)
     force_var = tk.BooleanVar(value=False)
-    subs_var = tk.StringVar(value="none")
+    subs_var = tk.StringVar(value="copy")
     ffmpeg_var = tk.StringVar(value=default_ffmpeg_bin)
     ffprobe_var = tk.StringVar(value=default_ffprobe_bin)
     print_cmd_var = tk.BooleanVar(value=False)
@@ -1045,6 +1053,7 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
     log_queue: queue.Queue[str] = queue.Queue()
     running = {"value": False}
     compare_state: dict[str, Path | None] = {"input": None, "output": None}
+    is_macos = py_platform.system().lower() == "darwin"
 
     def qlog(msg: str) -> None:
         log_queue.put(msg)
@@ -1081,6 +1090,26 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
             compare_btn.configure(state="normal")
         else:
             compare_btn.configure(state="disabled")
+
+    def make_action_button(
+        parent: tk.Misc,
+        text: str,
+        command: Callable[[], None],
+        color_hex: str,
+        state: str = "normal",
+    ):
+        if is_macos:
+            return ttk.Button(parent, text=text, command=command, state=state)
+        return tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=color_hex,
+            fg="white",
+            activebackground=color_hex,
+            activeforeground="white",
+            state=state,
+        )
 
     def launch_side_by_side() -> None:
         input_path = compare_state["input"]
@@ -1174,12 +1203,12 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
 
     ttk.Label(frm, text="Input").grid(row=0, column=0, sticky="w", **pad)
     ttk.Entry(frm, textvariable=input_var, width=90).grid(row=0, column=1, columnspan=5, sticky="we", **pad)
-    tk.Button(frm, text="File...", command=pick_input_file, bg="#3b82f6", fg="white").grid(row=0, column=6, **pad)
-    tk.Button(frm, text="Folder...", command=pick_input_folder, bg="#0ea5e9", fg="white").grid(row=0, column=7, **pad)
+    make_action_button(frm, "File...", pick_input_file, "#3b82f6").grid(row=0, column=6, **pad)
+    make_action_button(frm, "Folder...", pick_input_folder, "#0ea5e9").grid(row=0, column=7, **pad)
 
     ttk.Label(frm, text="Output Dir").grid(row=1, column=0, sticky="w", **pad)
     ttk.Entry(frm, textvariable=output_var, width=90).grid(row=1, column=1, columnspan=5, sticky="we", **pad)
-    tk.Button(frm, text="Browse...", command=pick_output_folder, bg="#14b8a6", fg="white").grid(row=1, column=6, **pad)
+    make_action_button(frm, "Browse...", pick_output_folder, "#14b8a6").grid(row=1, column=6, **pad)
 
     ttk.Label(frm, text="Platform").grid(row=2, column=0, sticky="w", **pad)
     ttk.Combobox(frm, textvariable=platform_var, values=("auto", "nvidia", "amd", "apple"), width=12).grid(
@@ -1207,16 +1236,9 @@ def launch_gui(default_ffmpeg_bin: str, default_ffprobe_bin: str) -> int:
     ttk.Label(frm, text="ffprobe").grid(row=4, column=4, sticky="e", **pad)
     ttk.Entry(frm, textvariable=ffprobe_var, width=35).grid(row=4, column=5, columnspan=3, sticky="we", **pad)
 
-    start_btn = tk.Button(frm, text="Start Conversion", command=start_conversion, bg="#22c55e", fg="white")
+    start_btn = make_action_button(frm, "Start Conversion", start_conversion, "#22c55e")
     start_btn.grid(row=5, column=0, columnspan=6, sticky="we", padx=8, pady=10)
-    compare_btn = tk.Button(
-        frm,
-        text="Open Side-by-Side",
-        command=launch_side_by_side,
-        bg="#f59e0b",
-        fg="white",
-        state="disabled",
-    )
+    compare_btn = make_action_button(frm, "Open Side-by-Side", launch_side_by_side, "#f59e0b", state="disabled")
     compare_btn.grid(row=5, column=6, columnspan=2, sticky="we", padx=8, pady=10)
 
     text_log = tk.Text(root, wrap="word")

@@ -15,9 +15,11 @@ Constraint: hardware encoding only (no CPU encoder fallback).
 - Converts `h264` sources (unless `--force-non-h264` is set)
 - Always outputs MP4 with `-tag:v hvc1`
 - Copies audio tracks with `-c:a copy`
+- Copies subtitle tracks by default with `--subs copy`
 - Uses default target video bitrate ratio `0.50` (`--target-ratio 0.50`)
 - Adapts tuning by resolution (360p to 2160p+)
 - In `--platform auto`, tries hardware encoders in fallback order
+- Skips conversion when computed target bitrate is greater than or equal to source bitrate
 
 ## Quick Start
 
@@ -166,9 +168,10 @@ Practical guidance for 4K:
 
 ## Subtitles
 
-- Default: `--subs none`
+- Default: `--subs copy`
 - `--subs copy`: copy subtitle streams (may fail for unsupported subtitle codecs in MP4)
 - `--subs mov_text`: convert subtitle streams to MP4 text subtitles
+- `--subs none`: disable subtitle output
 
 ## Requirements
 
